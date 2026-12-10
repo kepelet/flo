@@ -475,9 +475,11 @@ final class APIServiceMockTests: XCTestCase {
       "GET", "/api/album", statusCode: 401, json: "{}",
       headers: [API.NDAuthHeader: "should-not-be-adopted"])
 
-    let exp = expectation(description: "albums")
-    AlbumService.shared.getAlbum { _ in exp.fulfill() }
-    wait(for: [exp], timeout: 5)
+    let (token, expired) = observeSessionExpired()
+    defer { NotificationCenter.default.removeObserver(token) }
+
+    AlbumService.shared.getAlbum { _ in }
+    wait(for: [expired], timeout: 5)
 
     XCTAssertEqual(AuthService.shared.getCreds(key: "NDToken"), "nd-token-123")
   }
@@ -550,13 +552,26 @@ final class APIServiceMockTests: XCTestCase {
 
   // MARK: - Session expiry with "Save login info"
 
-  private func seedSavedLogin() throws {
+  /// The Keychain is unavailable to test hosts without entitlements (e.g. CI
+  /// runners); skip the Keychain-backed tests there instead of failing.
+  private func seedKeychain(token: String, password: String?) throws {
     let auth = UserAuth(
       id: "u1", username: "testuser", name: "Test User", isAdmin: true,
-      subsonicSalt: "salt", subsonicToken: "token-123", token: "stale-token")
+      subsonicSalt: "salt", subsonicToken: "token-123", token: token)
     let json = try String(data: JSONEncoder().encode(auth), encoding: .utf8)!
-    try KeychainManager.setAuthCreds(newValue: json)
-    try KeychainManager.setAuthPassword(newValue: "secret")
+
+    do {
+      try KeychainManager.setAuthCreds(newValue: json)
+      if let password = password {
+        try KeychainManager.setAuthPassword(newValue: password)
+      }
+    } catch {
+      throw XCTSkip("Keychain unavailable in this test host: \(error)")
+    }
+  }
+
+  private func seedSavedLogin() throws {
+    try seedKeychain(token: "stale-token", password: "secret")
     UserDefaultsManager.saveLoginInfo = true
   }
 
@@ -617,12 +632,7 @@ final class APIServiceMockTests: XCTestCase {
   }
 
   func testSessionExpired_withoutSavedLogin_logsOut() throws {
-    let auth = UserAuth(
-      id: "u1", username: "testuser", name: "Test User", isAdmin: true,
-      subsonicSalt: "salt", subsonicToken: "token-123", token: "nd-token-123")
-    try KeychainManager.setAuthCreds(
-      newValue: String(data: JSONEncoder().encode(auth), encoding: .utf8)!)
-    MockURLProtocol.stubJSON("GET", "/api/album", json: Self.albumsJSON)
+    try seedKeychain(token: "nd-token-123", password: nil)
 
     let viewModel = AuthViewModel()
     XCTAssertTrue(viewModel.isLoggedIn)
