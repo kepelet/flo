@@ -9,6 +9,12 @@ import Alamofire
 import Foundation
 import Pulse
 
+enum ReauthResult {
+  case success(UserAuth)
+  case rejected
+  case unreachable
+}
+
 enum IAPSessionCheckResult {
   case valid
   case invalid(String)
@@ -29,6 +35,8 @@ class AuthService {
   private var credentialGeneration: UInt64 = 0
   private let credentialsLock = NSLock()
   private var authMode: AuthMode = .standard
+  private var lastTokenPersist = Date.distantPast
+  private static let tokenPersistInterval: TimeInterval = 300
 
   private init() {
     if let jsonString = try? KeychainManager.getAuthCreds(),
@@ -71,7 +79,9 @@ class AuthService {
   }
 
   func isCurrentSession(_ snapshot: AuthSessionSnapshot) -> Bool {
-    sessionSnapshot() == snapshot
+    credentialsLock.lock()
+    defer { credentialsLock.unlock() }
+    return credentialGeneration == snapshot.generation
   }
 
   func getAuthMode() -> AuthMode {
@@ -87,6 +97,52 @@ class AuthService {
     credentialGeneration &+= 1
     self.NDToken = data.token
     self.subsonicParams = subsonicParams
+  }
+
+  /// Adopts the sliding-window token Navidrome returns in `X-ND-Authorization`
+  /// on every authenticated native API response. Without this the token
+  /// issued at login hard-expires after `ND_SESSIONTIMEOUT` (48h by default)
+  /// no matter how often the app is used.
+  ///
+  /// Ignored when the session the request was made under has since been
+  /// replaced or cleared. The in-memory token is always updated; the Keychain
+  /// copy is rewritten at most every `tokenPersistInterval` seconds.
+  func adoptRefreshedToken(_ token: String, for snapshot: AuthSessionSnapshot) {
+    guard !token.isEmpty else { return }
+
+    credentialsLock.lock()
+    guard credentialGeneration == snapshot.generation, NDToken != nil, NDToken != token else {
+      credentialsLock.unlock()
+      return
+    }
+    NDToken = token
+    let shouldPersist = Date().timeIntervalSince(lastTokenPersist) >= Self.tokenPersistInterval
+    if shouldPersist {
+      lastTokenPersist = Date()
+    }
+    credentialsLock.unlock()
+
+    if shouldPersist {
+      persistToken(token)
+    }
+  }
+
+  private func persistToken(_ token: String) {
+    guard let jsonString = try? KeychainManager.getAuthCreds(),
+      let jsonData = jsonString.data(using: .utf8),
+      let stored = try? JSONDecoder().decode(UserAuth.self, from: jsonData)
+    else { return }
+
+    let updated = UserAuth(
+      id: stored.id, username: stored.username, name: stored.name, isAdmin: stored.isAdmin,
+      lastFMApiKey: stored.lastFMApiKey, subsonicSalt: stored.subsonicSalt,
+      subsonicToken: stored.subsonicToken, token: token)
+
+    guard let encoded = try? JSONEncoder().encode(updated),
+      let encodedString = String(data: encoded, encoding: .utf8)
+    else { return }
+
+    try? KeychainManager.setAuthCreds(newValue: encodedString)
   }
 
   func clearCreds() {
@@ -106,10 +162,9 @@ class AuthService {
     serverUrl: String, username: String, password: String,
     completion: @escaping (AuthResult<UserAuth>) -> Void
   ) {
-    let serverBaseUrl = UserDefaultsManager.serverBaseURL
-    let isServerBaseURLExist = serverBaseUrl != ""
+    let baseUrl = serverUrl.isEmpty ? UserDefaultsManager.serverBaseURL : serverUrl
 
-    let url = "\(isServerBaseURLExist ? serverBaseUrl : serverUrl)\(API.NDEndpoint.login)"
+    let url = "\(baseUrl)\(API.NDEndpoint.login)"
 
     let parameters: [String: Any] = ["username": username, "password": password]
 
@@ -141,6 +196,39 @@ class AuthService {
     }
   }
 
+  /// Re-authenticates with stored credentials without surfacing UI errors.
+  /// Only an explicit 401 from the login endpoint (Navidrome's answer to bad
+  /// credentials) counts as `.rejected`; timeouts, DNS/VPN failures, proxy 403s
+  /// and 5xx responses are `.unreachable` so the
+  /// caller can keep the existing session instead of discarding it.
+  func reauthenticate(
+    serverUrl: String, username: String, password: String,
+    completion: @escaping (ReauthResult) -> Void
+  ) {
+    guard !serverUrl.isEmpty else {
+      completion(.unreachable)
+      return
+    }
+
+    let parameters: [String: Any] = ["username": username, "password": password]
+
+    APIManager.shared.login(
+      endpoint: "\(serverUrl)\(API.NDEndpoint.login)", parameters: parameters
+    ) { (response: DataResponse<UserAuth, AFError>) in
+      switch response.result {
+      case .success(let authResponse):
+        completion(.success(authResponse))
+      case .failure(let error):
+        let status = response.response?.statusCode ?? error.responseCode
+        if status == 401 {
+          completion(.rejected)
+        } else {
+          completion(.unreachable)
+        }
+      }
+    }
+  }
+
   /// Lightweight ND JWT liveness check for standard auth.
   /// Standard mode previously never revalidated (ghost session when ND token
   /// expires but Subsonic token still returns 200 for getScanStatus). Hits
@@ -159,7 +247,8 @@ class AuthService {
     var request = URLRequest(url: url)
     request.setValue("Bearer \(token)", forHTTPHeaderField: API.NDAuthHeader)
     request.timeoutInterval = 10
-    URLSession.shared.dataTask(with: request) { _, response, _ in
+    let session = sessionSnapshot()
+    URLSession.shared.dataTask(with: request) { [weak self] _, response, _ in
       guard let http = response as? HTTPURLResponse else {
         completion(.unreachable)
         return
@@ -167,6 +256,9 @@ class AuthService {
       if http.statusCode == 401 || http.statusCode == 403 {
         completion(.invalid("Session expired"))
       } else if (200..<300).contains(http.statusCode) {
+        if let refreshed = http.value(forHTTPHeaderField: API.NDAuthHeader) {
+          self?.adoptRefreshedToken(refreshed, for: session)
+        }
         completion(.valid)
       } else {
         completion(.unreachable)

@@ -13,11 +13,16 @@ final class MockURLProtocol: URLProtocol {
     let statusCode: Int
     let data: Data
     let contentType: String
+    let headers: [String: String]
 
-    init(statusCode: Int = 200, json: String, contentType: String = "application/json") {
+    init(
+      statusCode: Int = 200, json: String, contentType: String = "application/json",
+      headers: [String: String] = [:]
+    ) {
       self.statusCode = statusCode
       self.data = Data(json.utf8)
       self.contentType = contentType
+      self.headers = headers
     }
   }
 
@@ -35,9 +40,12 @@ final class MockURLProtocol: URLProtocol {
     handlers["\(method.uppercased()) \(path)"] = handler
   }
 
-  static func stubJSON(_ method: String, _ path: String, statusCode: Int = 200, json: String) {
+  static func stubJSON(
+    _ method: String, _ path: String, statusCode: Int = 200, json: String,
+    headers: [String: String] = [:]
+  ) {
     stub(method, path) { _ in
-      Response(statusCode: statusCode, json: json)
+      Response(statusCode: statusCode, json: json, headers: headers)
     }
   }
 
@@ -72,7 +80,7 @@ final class MockURLProtocol: URLProtocol {
       url: url,
       statusCode: response.statusCode,
       httpVersion: "HTTP/1.1",
-      headerFields: ["Content-Type": response.contentType]
+      headerFields: response.headers.merging(["Content-Type": response.contentType]) { _, new in new }
     )!
 
     client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
