@@ -74,16 +74,19 @@ class AuthViewModel: ObservableObject {
           AuthService.shared.setCreds(data)
           isLoggedIn = true
           verifyExistingSession()
-        } else if UserDefaultsManager.saveLoginInfo {
-          do {
-            password = try KeychainManager.getAuthPassword() ?? ""
-          } catch {
-            print("Error loading password from Keychain: \(error)")
-          }
+        } else if UserDefaultsManager.saveLoginInfo, hasSavedPassword {
+          user = UserAuth(
+            id: data.id, username: data.username, name: data.name, isAdmin: data.isAdmin,
+            lastFMApiKey: data.lastFMApiKey
+          )
+          AuthService.shared.setCreds(data)
+          isLoggedIn = true
 
-          // login() re-authenticates and issues a fresh token; do not verify
-          // the stale credentials in parallel (that could log out mid-login).
-          login()
+          // Restore the session optimistically and refresh the token in the
+          // background. Blocking the UI on a login round-trip meant that a
+          // launch while the server/VPN was unreachable dropped the user on
+          // the login screen even though the credentials were still saved.
+          reauthenticateWithSavedPassword()
         } else {
           user = UserAuth(
             id: data.id, username: data.username, name: data.name, isAdmin: data.isAdmin,
@@ -109,6 +112,58 @@ class AuthViewModel: ObservableObject {
   }
 
   private var isSessionVerificationInFlight = false
+  private var isReauthenticationInFlight = false
+
+  private var hasSavedPassword: Bool {
+    guard let saved = try? KeychainManager.getAuthPassword() else { return false }
+    return !saved.isEmpty
+  }
+
+  /// The server rejected the current session. With "Save login info" enabled
+  /// the stored password can mint a fresh token, so only fall back to a full
+  /// logout (which also wipes the saved password) when there is nothing to
+  /// re-authenticate with or the server rejects the stored credentials.
+  private func handleSessionRejected() {
+    if authMode == .standard, UserDefaultsManager.saveLoginInfo, hasSavedPassword {
+      reauthenticateWithSavedPassword()
+    } else {
+      logout()
+    }
+  }
+
+  private func reauthenticateWithSavedPassword() {
+    guard !isReauthenticationInFlight,
+      let savedPassword = try? KeychainManager.getAuthPassword(), !savedPassword.isEmpty
+    else { return }
+
+    let name = user?.username ?? username
+    let baseURL = UserDefaultsManager.serverBaseURL
+    guard !name.isEmpty, !baseURL.isEmpty else { return }
+
+    isReauthenticationInFlight = true
+    let session = AuthService.shared.sessionSnapshot()
+
+    AuthService.shared.reauthenticate(
+      serverUrl: baseURL, username: name, password: savedPassword
+    ) { [weak self] result in
+      DispatchQueue.main.async {
+        guard let self = self else { return }
+        self.isReauthenticationInFlight = false
+        guard AuthService.shared.isCurrentSession(session) else { return }
+
+        switch result {
+        case .success(let data):
+          self.persistAuthData(data)
+          self.isLoggedIn = true
+          NetworkMonitor.shared.probeServerReachability()
+        case .rejected:
+          self.logout()
+        case .unreachable:
+          break
+        }
+      }
+    }
+  }
 
   /// Revalidates the restored session against the server.
   ///
@@ -122,6 +177,7 @@ class AuthViewModel: ObservableObject {
 
     isSessionVerificationInFlight = true
     let verificationSession = AuthService.shared.sessionSnapshot()
+    let baseURL = UserDefaultsManager.serverBaseURL
 
     let completion: (IAPSessionCheckResult) -> Void = { [weak self] result in
       DispatchQueue.main.async {
@@ -130,16 +186,16 @@ class AuthViewModel: ObservableObject {
         guard AuthService.shared.isCurrentSession(verificationSession) else { return }
 
         if case .invalid = result {
-          self.logout()
+          self.handleSessionRejected()
         }
       }
     }
 
     if authMode == .iap {
-      AuthService.shared.verifySubsonicAccess(user, serverUrl: serverUrl, completion: completion)
+      AuthService.shared.verifySubsonicAccess(user, serverUrl: baseURL, completion: completion)
     } else {
       AuthService.shared.verifyNDSession(
-        serverUrl: serverUrl, token: verificationSession.ndToken, completion: completion)
+        serverUrl: baseURL, token: verificationSession.ndToken, completion: completion)
     }
   }
 
@@ -155,7 +211,7 @@ class AuthViewModel: ObservableObject {
     guard let requestSession = notification.object as? AuthSessionSnapshot,
       AuthService.shared.isCurrentSession(requestSession)
     else { return }
-    logout()
+    handleSessionRejected()
   }
 
   func login() {
@@ -213,6 +269,8 @@ class AuthViewModel: ObservableObject {
 
   // TODO: how to deal with "last playing" data?
   func logout() {
+    let lastUsername = user?.username ?? ""
+
     do {
       try KeychainManager.removeAuthCreds()
       AuthService.shared.clearCreds()
@@ -229,6 +287,12 @@ class AuthViewModel: ObservableObject {
       user = nil
       isLoggedIn = false
       authMode = .standard
+
+      // Prefill the login form so re-login is one tap away.
+      serverUrl = UserDefaultsManager.serverBaseURL
+      if !lastUsername.isEmpty {
+        username = lastUsername
+      }
     } catch {
       print("error>>>>> \(error)")
     }
@@ -257,7 +321,9 @@ class AuthViewModel: ObservableObject {
       }
 
       AuthService.shared.setCreds(data)
-      UserDefaultsManager.serverBaseURL = serverUrl
+      if !serverUrl.isEmpty {
+        UserDefaultsManager.serverBaseURL = serverUrl
+      }
 
       user = UserAuth(
         id: data.id, username: data.username, name: data.name, isAdmin: data.isAdmin,

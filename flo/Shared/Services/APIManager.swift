@@ -87,6 +87,7 @@ class APIManager {
     )
     .validate(statusCode: 200..<300)
     .responseDecodable(of: T.self) { response in
+      Self.adoptRefreshedTokenIfPresent(response: response.response, authSession: authSession)
       Self.notifySessionExpiredIfNeeded(
         response: response.response, error: response.error, authSession: authSession)
       completion(response)
@@ -190,6 +191,17 @@ class APIManager {
 }
 
 extension APIManager {
+  /// Navidrome's native API re-issues the session token in `X-ND-Authorization`
+  /// on every authenticated 2xx response (sliding `ND_SESSIONTIMEOUT` window).
+  static func adoptRefreshedTokenIfPresent(
+    response: HTTPURLResponse?, authSession: AuthSessionSnapshot
+  ) {
+    guard let response = response, (200..<300).contains(response.statusCode),
+      let token = response.value(forHTTPHeaderField: API.NDAuthHeader)
+    else { return }
+    AuthService.shared.adoptRefreshedToken(token, for: authSession)
+  }
+
   /// Posts .sessionExpired when the underlying HTTP response is 401/403.
   /// Centralizes ghost-session recovery so NDEndpoint + Subsonic callers do
   /// not need to duplicate status-code inspection.

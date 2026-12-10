@@ -456,6 +456,188 @@ final class APIServiceMockTests: XCTestCase {
     wait(for: [exp], timeout: 5)
   }
 
+  // MARK: - Token refresh (sliding ND session)
+
+  func testNDEndpoint_adoptsRefreshedTokenHeader() {
+    MockURLProtocol.stubJSON(
+      "GET", "/api/album", json: Self.albumsJSON,
+      headers: [API.NDAuthHeader: "refreshed-token"])
+
+    let exp = expectation(description: "albums")
+    AlbumService.shared.getAlbum { _ in exp.fulfill() }
+    wait(for: [exp], timeout: 5)
+
+    XCTAssertEqual(AuthService.shared.getCreds(key: "NDToken"), "refreshed-token")
+  }
+
+  func testNDEndpoint_401_doesNotAdoptTokenHeader() {
+    MockURLProtocol.stubJSON(
+      "GET", "/api/album", statusCode: 401, json: "{}",
+      headers: [API.NDAuthHeader: "should-not-be-adopted"])
+
+    let exp = expectation(description: "albums")
+    AlbumService.shared.getAlbum { _ in exp.fulfill() }
+    wait(for: [exp], timeout: 5)
+
+    XCTAssertEqual(AuthService.shared.getCreds(key: "NDToken"), "nd-token-123")
+  }
+
+  func testAdoptRefreshedToken_ignoresReplacedSession() {
+    let stale = AuthService.shared.sessionSnapshot()
+
+    AuthService.shared.setCreds(
+      UserAuth(
+        id: "u2", username: "other", name: "Other", isAdmin: false,
+        subsonicSalt: "s", subsonicToken: "t", token: "other-token"))
+
+    AuthService.shared.adoptRefreshedToken("late-token", for: stale)
+
+    XCTAssertEqual(AuthService.shared.getCreds(key: "NDToken"), "other-token")
+  }
+
+  func testAdoptRefreshedToken_keepsSessionCurrent() {
+    let snapshot = AuthService.shared.sessionSnapshot()
+
+    AuthService.shared.adoptRefreshedToken("newer-token", for: snapshot)
+
+    XCTAssertEqual(AuthService.shared.getCreds(key: "NDToken"), "newer-token")
+    XCTAssertTrue(AuthService.shared.isCurrentSession(snapshot))
+  }
+
+  // MARK: - Silent re-authentication
+
+  private func reauthenticate(username: String = "testuser") -> ReauthResult? {
+    let exp = expectation(description: "reauth")
+    var result: ReauthResult?
+
+    AuthService.shared.reauthenticate(serverUrl: baseURL, username: username, password: "secret") {
+      result = $0
+      exp.fulfill()
+    }
+
+    wait(for: [exp], timeout: 5)
+    return result
+  }
+
+  func testReauthenticate_success() {
+    guard case .success(let auth)? = reauthenticate() else {
+      return XCTFail("Expected success")
+    }
+    XCTAssertEqual(auth.username, "testuser")
+  }
+
+  func testReauthenticate_401_isRejected() {
+    guard case .rejected? = reauthenticate(username: "invalid_user") else {
+      return XCTFail("Expected rejected")
+    }
+  }
+
+  func testReauthenticate_serverError_isUnreachable() {
+    MockURLProtocol.stubJSON("POST", "/auth/login", statusCode: 403, json: "{}")
+
+    guard case .unreachable? = reauthenticate() else {
+      return XCTFail("A proxy 403 must not be treated as bad credentials")
+    }
+  }
+
+  func testReauthenticate_transportFailure_isUnreachable() {
+    MockURLProtocol.reset()
+
+    guard case .unreachable? = reauthenticate() else {
+      return XCTFail("Expected unreachable")
+    }
+  }
+
+  // MARK: - Session expiry with "Save login info"
+
+  private func seedSavedLogin() throws {
+    let auth = UserAuth(
+      id: "u1", username: "testuser", name: "Test User", isAdmin: true,
+      subsonicSalt: "salt", subsonicToken: "token-123", token: "stale-token")
+    let json = try String(data: JSONEncoder().encode(auth), encoding: .utf8)!
+    try KeychainManager.setAuthCreds(newValue: json)
+    try KeychainManager.setAuthPassword(newValue: "secret")
+    UserDefaultsManager.saveLoginInfo = true
+  }
+
+  private func waitForMainQueue(_ seconds: TimeInterval = 0.5) {
+    let exp = expectation(description: "main queue settled")
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { exp.fulfill() }
+    wait(for: [exp], timeout: seconds + 2)
+  }
+
+  func testSessionExpired_withSavedLogin_reauthenticatesInsteadOfLoggingOut() throws {
+    try seedSavedLogin()
+    defer { UserDefaultsManager.saveLoginInfo = false }
+
+    let viewModel = AuthViewModel()
+    XCTAssertTrue(viewModel.isLoggedIn)
+    waitForMainQueue()
+
+    NotificationCenter.default.post(
+      name: .sessionExpired, object: AuthService.shared.sessionSnapshot())
+    waitForMainQueue()
+
+    XCTAssertTrue(viewModel.isLoggedIn)
+    XCTAssertEqual(try KeychainManager.getAuthPassword(), "secret")
+    XCTAssertTrue(UserDefaultsManager.saveLoginInfo)
+    XCTAssertEqual(AuthService.shared.getCreds(key: "NDToken"), "nd-token-123")
+  }
+
+  func testSessionExpired_withSavedLogin_serverUnreachable_keepsSession() throws {
+    try seedSavedLogin()
+    defer { UserDefaultsManager.saveLoginInfo = false }
+
+    MockURLProtocol.stub("POST", "/auth/login") { _ in nil }
+
+    let viewModel = AuthViewModel()
+    waitForMainQueue()
+
+    NotificationCenter.default.post(
+      name: .sessionExpired, object: AuthService.shared.sessionSnapshot())
+    waitForMainQueue()
+
+    XCTAssertTrue(viewModel.isLoggedIn)
+    XCTAssertEqual(try KeychainManager.getAuthPassword(), "secret")
+  }
+
+  func testSessionExpired_withSavedLogin_rejectedCredentials_logsOut() throws {
+    try seedSavedLogin()
+    defer { UserDefaultsManager.saveLoginInfo = false }
+
+    MockURLProtocol.stubJSON(
+      "POST", "/auth/login", statusCode: 401, json: #"{"error":"invalid username or password"}"#)
+
+    let viewModel = AuthViewModel()
+    waitForMainQueue()
+
+    XCTAssertFalse(viewModel.isLoggedIn)
+    XCTAssertNil(try KeychainManager.getAuthPassword())
+    XCTAssertFalse(UserDefaultsManager.saveLoginInfo)
+  }
+
+  func testSessionExpired_withoutSavedLogin_logsOut() throws {
+    let auth = UserAuth(
+      id: "u1", username: "testuser", name: "Test User", isAdmin: true,
+      subsonicSalt: "salt", subsonicToken: "token-123", token: "nd-token-123")
+    try KeychainManager.setAuthCreds(
+      newValue: String(data: JSONEncoder().encode(auth), encoding: .utf8)!)
+    MockURLProtocol.stubJSON("GET", "/api/album", json: Self.albumsJSON)
+
+    let viewModel = AuthViewModel()
+    XCTAssertTrue(viewModel.isLoggedIn)
+    waitForMainQueue()
+    XCTAssertTrue(viewModel.isLoggedIn)
+
+    NotificationCenter.default.post(
+      name: .sessionExpired, object: AuthService.shared.sessionSnapshot())
+    waitForMainQueue()
+
+    XCTAssertFalse(viewModel.isLoggedIn)
+    XCTAssertEqual(viewModel.username, "testuser")
+    XCTAssertEqual(viewModel.serverUrl, baseURL)
+  }
+
   // MARK: - Refresh failure flag (cache-stall UX)
 
   @MainActor
